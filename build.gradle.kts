@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.sticks3navi"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 1315
+        versionName = "0.13.15"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

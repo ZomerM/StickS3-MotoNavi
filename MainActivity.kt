@@ -9,11 +9,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import android.text.TextUtils
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,14 +43,18 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -72,12 +80,37 @@ class MainActivity : ComponentActivity() {
 
         var stickSoundEnabled by mutableStateOf(true)
         var stickHooliganMode by mutableStateOf(true)
-        var stickFirmwareVersion by mutableStateOf("v0.4.9")
+        var stickFirmwareVersion by mutableStateOf("v0.13.15")
         var stickSavedDevices by mutableStateOf("Ожидание данных со стика...")
+        var pairedStickMac by mutableStateOf("")
+
+        // 0 = Светлая, 1 = Тёмная, 2 = Авто
+        var stickThemeMode by mutableIntStateOf(1)
+        var appThemeMode by mutableIntStateOf(2)
+        var isAutoDaytimeNow by mutableStateOf(true)
+
+        // 0 = Горизонт. (кнопка снизу), 1 = Правша (кнопка справа), 2 = Левша (кнопка слева)
+        var stickOrientationMode by mutableIntStateOf(0)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (checkNotificationListenerEnabled(this)) {
+            try {
+                NotificationListenerService.requestRebind(
+                    ComponentName(this, NaviListenerService::class.java)
+                )
+            } catch (_: Exception) {}
+        }
+
+        val prefs = getSharedPreferences("moto_navi_prefs", Context.MODE_PRIVATE)
+        stickThemeMode = prefs.getInt("stick_theme_mode", 1)
+        appThemeMode = prefs.getInt("app_theme_mode", 2)
+        stickOrientationMode = prefs.getInt("stick_orientation_mode", 0)
+        pairedStickMac = prefs.getString("saved_stick_mac", "") ?: ""
+        isAutoDaytimeNow = NaviListenerService.isDaytimeByGps()
+
         setContent {
             val context = LocalContext.current
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -86,13 +119,21 @@ class MainActivity : ComponentActivity() {
             var hasBtAndGpsPerms by remember { mutableStateOf(checkBtAndGpsPermissions(context)) }
             var hasNotifPerm by remember { mutableStateOf(checkNotificationListenerEnabled(context)) }
 
-            // Обновляем статус разрешений и синхронизируем часы при каждом возврате на экран
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
                         hasBtAndGpsPerms = checkBtAndGpsPermissions(context)
                         hasNotifPerm = checkNotificationListenerEnabled(context)
+                        isAutoDaytimeNow = NaviListenerService.isDaytimeByGps()
+                        if (hasNotifPerm && NaviListenerService.instance == null) {
+                            try {
+                                NotificationListenerService.requestRebind(
+                                    ComponentName(context, NaviListenerService::class.java)
+                                )
+                            } catch (_: Exception) {}
+                        }
                         NaviListenerService.instance?.syncClockWithStick()
+                        NaviListenerService.instance?.applyAutoThemeIfNeeded()
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -101,7 +142,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            MaterialTheme {
+            val isAppDark = when (appThemeMode) {
+                0 -> false
+                1 -> true
+                else -> !isAutoDaytimeNow
+            }
+            val colorScheme = if (isAppDark) darkColorScheme() else lightColorScheme()
+
+            MaterialTheme(colorScheme = colorScheme) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
@@ -111,7 +159,12 @@ class MainActivity : ComponentActivity() {
                             showServiceMenu = false
                         }
                         ServiceMenuScreen(
-                            onBack = { showServiceMenu = false }
+                            onBack = { showServiceMenu = false },
+                            onAppThemeChanged = { newMode ->
+                                appThemeMode = newMode
+                                isAutoDaytimeNow = NaviListenerService.isDaytimeByGps()
+                                prefs.edit().putInt("app_theme_mode", newMode).apply()
+                            }
                         )
                     } else {
                         MainScreen(
@@ -185,13 +238,10 @@ fun checkNotificationListenerEnabled(context: Context): Boolean {
     }
     return false
 }
-
 fun launchYandexNavigator(context: Context) {
     val pm = context.packageManager
-    // Сначала пробуем открыть Яндекс Навигатор, если его нет — Яндекс Карты
     val naviIntent = pm.getLaunchIntentForPackage("ru.yandex.yandexnavi")
     val mapsIntent = pm.getLaunchIntentForPackage("ru.yandex.yandexmaps")
-
     when {
         naviIntent != null -> {
             naviIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -216,7 +266,6 @@ fun launchYandexNavigator(context: Context) {
         }
     }
 }
-
 @Composable
 fun MainScreen(
     showBtGpsButton: Boolean,
@@ -233,7 +282,6 @@ fun MainScreen(
             .navigationBarsPadding()
             .padding(24.dp)
     ) {
-        // Верх экрана: статус подключения (строго ниже системного статус-бара)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -246,7 +294,7 @@ fun MainScreen(
                 style = MaterialTheme.typography.titleMedium,
                 textAlign = TextAlign.Center
             )
-// Кнопки выдачи прав показываются только до тех пор, пока разрешения не выданы
+
             if (showBtGpsButton) {
                 Spacer(modifier = Modifier.height(16.dp))
                 OutlinedButton(
@@ -266,7 +314,7 @@ fun MainScreen(
                 }
             }
         }
-// Центр экрана: кнопка "Запустить Я.Навигатор"
+
         Button(
             onClick = onLaunchNavigator,
             modifier = Modifier
@@ -280,7 +328,7 @@ fun MainScreen(
                 fontWeight = FontWeight.SemiBold
             )
         }
-// Нижний правый угол: кнопка шестерёнки (приподнята над системной панелью кнопок Android)
+
         FloatingActionButton(
             onClick = onOpenSettings,
             modifier = Modifier
@@ -291,6 +339,7 @@ fun MainScreen(
         }
     }
 }
+
 @Composable
 fun GearIcon() {
     val gearColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -330,6 +379,7 @@ fun GearIcon() {
         )
     }
 }
+
 @Composable
 fun CircleBackButton(onClick: () -> Unit) {
     val strokeColor = MaterialTheme.colorScheme.onBackground
@@ -374,9 +424,77 @@ fun CircleBackButton(onClick: () -> Unit) {
         )
     }
 }
+
 @Composable
-fun ServiceMenuScreen(onBack: () -> Unit) {
+fun TripleOptionSelector(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit
+) {
+    val shape = RoundedCornerShape(10.dp)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(shape)
+            .border(1.dp, MaterialTheme.colorScheme.outline, shape)
+    ) {
+        options.forEachIndexed { index, label ->
+            val isSelected = selectedIndex == index
+            val bgColor = if (isSelected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+            }
+            val textColor = if (isSelected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .background(bgColor)
+                    .clickable { onSelect(index) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    color = textColor,
+                    fontSize = 14.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ServiceMenuScreen(
+    onBack: () -> Unit,
+    onAppThemeChanged: (Int) -> Unit
+) {
     val scrollState = rememberScrollState()
+    val stickThemeHint = when (MainActivity.stickThemeMode) {
+        0 -> "Светлая"
+        1 -> "Темная"
+        else -> "Авто"
+    }
+    val appThemeHint = when (MainActivity.appThemeMode) {
+        0 -> "Светлая"
+        1 -> "Темная"
+        else -> "Авто"
+    }
+    val orientationHint = when (MainActivity.stickOrientationMode) {
+        0 -> "Горизонт."
+        1 -> "Правша"
+        else -> "Левша"
+    }
+    val savedMacText = if (MainActivity.pairedStickMac.isBlank()) "Не выбран (автопоиск)" else MainActivity.pairedStickMac
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -385,7 +503,6 @@ fun ServiceMenuScreen(onBack: () -> Unit) {
             .verticalScroll(scrollState)
             .padding(horizontal = 20.dp, vertical = 16.dp)
     ) {
-// Верхняя панель с кнопкой "Назад" и заголовком (ниже системного статус-бара)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -400,7 +517,8 @@ fun ServiceMenuScreen(onBack: () -> Unit) {
         }
         Spacer(modifier = Modifier.height(16.dp))
         HorizontalDivider()
-// === ПЕРВЫЙ ПУНКТ: ДЕМО РЕЖИМ ===
+
+        // === ПЕРВЫЙ ПУНКТ: ДЕМО РЕЖИМ ===
         Column(modifier = Modifier.padding(vertical = 16.dp)) {
             Text(
                 text = "Отладка экрана",
@@ -431,7 +549,8 @@ fun ServiceMenuScreen(onBack: () -> Unit) {
             }
         }
         HorizontalDivider()
-// === БЛОК 1: ПАМЯТЬ БТ ===
+
+        // === БЛОК 1: ПАМЯТЬ БТ ===
         Column(modifier = Modifier.padding(vertical = 16.dp)) {
             Text(
                 text = "Память БТ",
@@ -441,17 +560,32 @@ fun ServiceMenuScreen(onBack: () -> Unit) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Сохранённое устройство: ${MainActivity.stickSavedDevices}",
+                text = "Привязанный стик: $savedMacText",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Статус стика: ${MainActivity.stickSavedDevices}",
                 style = MaterialTheme.typography.bodyMedium
             )
             Spacer(modifier = Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = {
+                    NaviListenerService.instance?.forgetAndRescanStick()
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Найти / Сменить стик")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = {
                     NaviListenerService.instance?.resetStickBluetooth()
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Color(0xFFD32F2F)
-                )
+                ),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Сбросить память БТ на стике")
             }
@@ -515,7 +649,94 @@ fun ServiceMenuScreen(onBack: () -> Unit) {
             )
         }
         HorizontalDivider()
-// === БЛОК 4: ВЕРСИЯ ===
+// === БЛОК 4: ТЕМА НА УСТРОЙСТВЕ ===
+        Column(modifier = Modifier.padding(vertical = 16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Тема на устройстве",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = stickThemeHint,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            TripleOptionSelector(
+                options = listOf("Светлая", "Тёмная", "Авто"),
+                selectedIndex = MainActivity.stickThemeMode,
+                onSelect = { newMode ->
+                    NaviListenerService.instance?.setStickThemeMode(newMode)
+                }
+            )
+        }
+        HorizontalDivider()
+// === БЛОК 5: ТЕМА В ПРИЛОЖЕНИИ ===
+        Column(modifier = Modifier.padding(vertical = 16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Тема в приложении",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = appThemeHint,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            TripleOptionSelector(
+                options = listOf("Светлая", "Тёмная", "Авто"),
+                selectedIndex = MainActivity.appThemeMode,
+                onSelect = { newMode ->
+                    onAppThemeChanged(newMode)
+                }
+            )
+        }
+        HorizontalDivider()
+// === БЛОК 6: ОРИЕНТАЦИЯ (ПЕРЕД ВЕРСИЕЙ) ===
+        Column(modifier = Modifier.padding(vertical = 16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Ориентация",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = orientationHint,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            TripleOptionSelector(
+                options = listOf("Горизонт.", "Правша", "Левша"),
+                selectedIndex = MainActivity.stickOrientationMode,
+                onSelect = { newOrient ->
+                    NaviListenerService.instance?.setStickOrientationMode(newOrient)
+                }
+            )
+        }
+        HorizontalDivider()
+// === БЛОК 7: ВЕРСИЯ (ВСЕГДА В САМОМ НИЗУ) ===
         Column(modifier = Modifier.padding(vertical = 16.dp)) {
             Text(
                 text = "Версия",
@@ -528,6 +749,11 @@ fun ServiceMenuScreen(onBack: () -> Unit) {
                 text = "Прошивка стика: ${MainActivity.stickFirmwareVersion}",
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Приложение: v0.13.15",
+                style = MaterialTheme.typography.bodyMedium
             )
         }
     }
